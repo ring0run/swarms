@@ -1,21 +1,66 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { check, event, idSchema, type Run, stamp } from './domain.js';
+import { check, event, idSchema, Problem, type Run, stamp } from './domain.js';
+
+// A live PID can belong to a different process after a controller exits.
+function processBirth(pid: number): string | null {
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      return start ? `${boot}:${start}` : null;
+    }
+    if (process.platform === 'darwin') {
+      return (
+        execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+          env: { LC_ALL: 'C', TZ: 'UTC' },
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 1000,
+        }).trim() || null
+      );
+    }
+  } catch {}
+  return null;
+}
 
 // One controller per profile. Keep cancellation separate from controller checkpoints.
 export class Store {
   private db: DatabaseSync;
+  private claims = new WeakMap<Run, string>();
   constructor(dir: string) {
     const file = join(dir, 'runs.sqlite');
+    // Create with private permissions from the start. Never chmod an existing path.
+    try {
+      const fd = openSync(
+        file,
+        constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        0o600,
+      );
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || st.mode & 0o077)
+          throw new Error('Invalid ledger');
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      throw new Problem(
+        'profile',
+        'Use a regular owner-only runs.sqlite (0600) inside your private profile.',
+      );
+    }
     this.db = new DatabaseSync(file);
-    chmodSync(file, 0o600);
     this.db.exec(`PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY, request TEXT UNIQUE, data TEXT NOT NULL,
         owner INTEGER, cancel INTEGER DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, token TEXT NOT NULL, birth TEXT);
       CREATE TABLE IF NOT EXISTS planning (key TEXT PRIMARY KEY);
       CREATE UNIQUE INDEX IF NOT EXISTS active ON runs((1)) WHERE owner IS NOT NULL;`);
   }
@@ -78,7 +123,13 @@ export class Store {
     });
   }
   signals(id: string) {
-    const row = this.db.prepare('SELECT owner,cancel FROM runs WHERE id=?').get(id);
+    return this.snapshot(id).s;
+  }
+  snapshot(id: string) {
+    const query = this.db.prepare(
+      'SELECT data,owner,cancel,birth FROM runs LEFT JOIN claims USING(id) WHERE id=?',
+    );
+    const row = query.get(idSchema.parse(id));
     check(row, 'not_found', 'Unknown run.');
     const pid = Number(row.owner);
     let alive = pid > 0;
@@ -88,7 +139,21 @@ export class Store {
       } catch (error) {
         alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
       }
-    return { cancel: !!row.cancel, alive, pid };
+    if (alive && row.birth) {
+      const birth = processBirth(pid);
+      if (birth && birth !== row.birth) alive = false;
+    }
+    // A controller may have committed its final transaction while we checked the PID.
+    const current = pid && !alive ? query.get(id) : row;
+    check(current, 'not_found', 'Unknown run.');
+    return {
+      r: JSON.parse(String(current.data)) as Run,
+      s: {
+        cancel: !!current.cancel,
+        alive: current.owner !== row.owner ? !!current.owner : alive,
+        pid: Number(current.owner),
+      },
+    };
   }
   approve(id: string) {
     return this.atomic(() => {
@@ -137,17 +202,46 @@ export class Store {
         'Another run owns this profile. Wait for completion or recover an interrupted run.',
       );
       this.db.prepare('UPDATE runs SET data=?,owner=? WHERE id=?').run(JSON.stringify(r), process.pid, id);
+      const token = newId();
+      this.db
+        .prepare('INSERT OR REPLACE INTO claims(id,token,birth) VALUES(?,?,?)')
+        .run(id, token, processBirth(process.pid));
+      this.claims.set(r, token);
       return r;
     });
   }
   private replace(r: Run) {
     this.db.prepare('UPDATE runs SET data=? WHERE id=?').run(JSON.stringify(r), r.id);
   }
-  save(r: Run, release = false) {
+  private token(r: Run) {
+    const token = this.claims.get(r);
+    check(token, 'ownership', 'Missing controller claim.');
+    return token;
+  }
+  cancelled(r: Run) {
+    const row = this.db
+      .prepare('SELECT cancel FROM runs JOIN claims USING(id) WHERE id=? AND owner=? AND token=?')
+      .get(r.id, process.pid, this.token(r));
+    check(row, 'ownership', 'Controller no longer owns run.');
+    return !!row.cancel;
+  }
+  save(r: Run) {
     const result = this.db
-      .prepare('UPDATE runs SET data=?,owner=? WHERE id=? AND owner=?')
-      .run(JSON.stringify(r), release ? null : process.pid, r.id, process.pid);
+      .prepare(
+        'UPDATE runs SET data=? WHERE id=? AND owner=? AND id IN (SELECT id FROM claims WHERE token=?)',
+      )
+      .run(JSON.stringify(r), r.id, process.pid, this.token(r));
     check(result.changes === 1, 'ownership', 'Controller no longer owns run.');
+  }
+  finish(r: Run, interrupted = false, recover = false) {
+    this.atomic(() => {
+      if (this.cancelled(r) || interrupted) r.phase = 'cancelled';
+      r.ended = stamp();
+      event(r, recover ? 'Recovery finished' : `Run ${r.phase}`);
+      this.db.prepare('UPDATE runs SET data=?,owner=NULL WHERE id=?').run(JSON.stringify(r), r.id);
+      this.db.prepare('DELETE FROM claims WHERE id=?').run(r.id);
+    });
+    this.claims.delete(r);
   }
 }
 export const newId = () => randomBytes(10).toString('hex');

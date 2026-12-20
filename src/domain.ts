@@ -1,5 +1,15 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { Ring0Error } from '@ring0/sdk';
@@ -37,6 +47,46 @@ export const credential = z.union([
   z.strictObject({ file: z.string().refine(isAbsolute) }),
 ]);
 export type Key = z.infer<typeof credential>;
+// Validate and read the same descriptor. Never follow a final symlink or block on a pipe.
+function readText(path: string, limit: number, ownerOnly: boolean, excluded: string[] = []) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > limit || (ownerOnly && (st.uid !== process.getuid?.() || st.mode & 0o077)))
+      throw new Error('Invalid file');
+    for (const file of excluded) {
+      const key = statSync(file, { throwIfNoEntry: false });
+      if (key && st.dev === key.dev && st.ino === key.ino) throw new Error('Private file');
+    }
+    const buffer = Buffer.alloc(limit + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const n = readSync(fd, buffer, length, buffer.length - length, null);
+      if (!n) break;
+      length += n;
+    }
+    if (length > limit) throw new Error('File exceeds limit');
+    return new TextDecoder('utf8', { fatal: true }).decode(buffer.subarray(0, length));
+  } finally {
+    closeSync(fd);
+  }
+}
+export function configuredKeys(cfg: Config) {
+  return [cfg.ring?.key, cfg.worker.key, cfg.verifier?.key, cfg.planner.key].filter(
+    (ref): ref is Key => !!ref,
+  );
+}
+export function readInput(file: string, cfg: Config) {
+  const excluded = configuredKeys(cfg).flatMap((ref) => ('file' in ref ? [ref.file] : []));
+  try {
+    return readText(file, 65536, false, excluded);
+  } catch {
+    throw new Problem(
+      'input',
+      'Use a regular UTF-8 file under 64 KiB. Configured credentials cannot be inputs.',
+    );
+  }
+}
 export function secret(ref: Key) {
   if ('env' in ref) {
     const value = process.env[ref.env]?.trim();
@@ -44,11 +94,8 @@ export function secret(ref: Key) {
     return value;
   }
   try {
-    const st = lstatSync(ref.file);
-    if (st.isFile() && !(st.mode & 0o077) && st.uid === process.getuid?.() && st.size < 16384) {
-      const value = readFileSync(ref.file, 'utf8').trim();
-      if (value) return value;
-    }
+    const value = readText(ref.file, 16383, true).trim();
+    if (value) return value;
   } catch {}
   throw new Problem('credential', 'Use a nonempty, owner-only key file with mode 0600.');
 }
@@ -140,11 +187,11 @@ export function load(dir: string) {
   try {
     const st = lstatSync(dir);
     if (!st.isDirectory() || st.uid !== process.getuid?.() || st.mode & 0o077) throw new Error();
-    raw = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+    raw = JSON.parse(readText(join(dir, 'config.json'), 262144, true));
   } catch {
     throw new Problem(
       'profile',
-      'Run swarm init first. Use a private directory (0700) containing valid config.json.',
+      'Run swarm init first. Use a private directory (0700) containing a regular owner-only config.json (0600).',
     );
   }
   return configSchema.parse(raw);

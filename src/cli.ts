@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-import { lstatSync, readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Command, CommanderError, Option } from 'commander';
 import { z } from 'zod';
-import { check, defaults, diagnostic, filename, home, init } from './domain.js';
+import { check, defaults, diagnostic, filename, home, init, readInput } from './domain.js';
 import { Swarms } from './index.js';
 import { example } from './plan.js';
 
@@ -69,13 +68,8 @@ cli
       const inputs: Record<string, string> = {};
       for (const path of o.input ?? []) {
         const name = filename.parse(basename(path));
-        const st = lstatSync(path);
-        check(
-          st.isFile() && st.size <= 65536 && !Object.hasOwn(inputs, name),
-          'input',
-          'Supply distinct regular text files under 64 KiB.',
-        );
-        inputs[name] = new TextDecoder('utf8', { fatal: true }).decode(readFileSync(path));
+        check(!Object.hasOwn(inputs, name), 'input', 'Supply distinct input file names.');
+        inputs[name] = readInput(path, s.config);
       }
       return s.plan({ goal, units: o.unit, inputs, requestId: o.requestId });
     }),

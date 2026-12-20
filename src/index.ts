@@ -6,13 +6,13 @@ import { credentials, execute } from './controller.js';
 import {
   type Config,
   check,
+  configuredKeys,
   digest,
   home,
   inference,
   load,
   Problem,
   type Request,
-  type Run,
   terminal,
   usages,
 } from './domain.js';
@@ -23,10 +23,28 @@ import { Store } from './store.js';
 export { type Config, defaults, diagnostic, home, init, Problem, type Request, type Run } from './domain.js';
 export { example } from './plan.js';
 
-function launch(dir: string, id: string) {
+export function controllerEnv(dir: string, cfg: Config) {
+  const names = [
+    'HOME',
+    'PATH',
+    'LANG',
+    'TZ',
+    'TMPDIR',
+    'NODE_EXTRA_CA_CERTS',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    ...configuredKeys(cfg).flatMap((ref) => ('env' in ref ? [ref.env] : [])),
+  ];
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of names) if (process.env[name] !== undefined) env[name] = process.env[name];
+  env.SWARM_HOME = resolve(dir);
+  return env;
+}
+
+function launch(dir: string, id: string, cfg: Config) {
   return new Promise<void>((ok, fail) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./runner.js', import.meta.url)), id], {
-      env: { ...process.env, SWARM_HOME: resolve(dir) },
+      env: controllerEnv(dir, cfg),
       detached: true,
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
@@ -97,10 +115,9 @@ export class Swarms {
     };
   }
   async plan(request: Request) {
-    return this.view(await plan(this.db, this.config, request));
+    return this.status((await plan(this.db, this.config, request)).id);
   }
-  private view(r: Run) {
-    const s = this.db.signals(r.id);
+  private view({ r, s }: ReturnType<Store['snapshot']>) {
     const interrupted = r.phase === 'running' && !s.alive;
     const cleanup = r.jobs
       .filter((j) => j.cleanup === 'unconfirmed')
@@ -158,12 +175,13 @@ export class Swarms {
     };
   }
   status(id: string) {
-    return this.view(this.db.get(id));
+    return this.view(this.db.snapshot(id));
   }
   inspect(id: string) {
-    const r = this.db.get(id);
+    const snapshot = this.db.snapshot(id);
+    const r = snapshot.r;
     return {
-      ...this.view(r),
+      ...this.view(snapshot),
       jobs: r.jobs.map((j) => ({ ...j, unit: j.unit + 1 })),
       events: r.events,
       planner: r.planner,
@@ -175,19 +193,22 @@ export class Swarms {
     return this.db.list();
   }
   approve(id: string) {
-    return this.view(this.db.approve(id));
+    this.db.approve(id);
+    return this.status(id);
   }
   cancel(id: string) {
-    return this.view(this.db.cancel(id));
+    this.db.cancel(id);
+    return this.status(id);
   }
   async recover(id: string) {
-    return this.view(await execute(this.db, this.config, id, { recover: true }));
+    await execute(this.db, this.config, id, { recover: true });
+    return this.status(id);
   }
   async run(id: string) {
     const state = this.status(id);
     if (state.phase === 'running' || terminal(state.phase)) return state;
     check(state.phase === 'ready', 'approval', 'Human approval required before launching this plan.');
-    await launch(this.dir, id);
+    await launch(this.dir, id, this.config);
     return this.status(id);
   }
   async wait(id: string, seconds = 30) {

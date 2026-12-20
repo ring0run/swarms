@@ -60,14 +60,27 @@ for name in os.listdir(d):
     if not stat.S_ISREG(os.stat(name,dir_fd=d,follow_symlinks=False).st_mode):
         raise ValueError("regular files only")
     f=os.open(name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=d)
-    with os.fdopen(f,"rb") as fh:
-        data=fh.read(65537)
+    try:
+        if not stat.S_ISREG(os.fstat(f).st_mode):
+            raise ValueError("regular files only")
+        with os.fdopen(f,"rb",closefd=False) as fh:
+            data=fh.read(65537)
+    finally:
+        os.close(f)
     size+=len(data)
     if len(files)>=24 or size>65536:
         raise ValueError("artifact limit")
     files[name]=data.decode("utf-8")
 print(json.dumps(files,ensure_ascii=False))
 '`;
+export function toolOutput(text: string, truncated: boolean) {
+  const bytes = Buffer.from(text);
+  if (!truncated && bytes.length <= 4096) return text;
+  const marker = ' [truncated]';
+  const end = 4096 - Buffer.byteLength(marker);
+  // Streaming decode leaves an incomplete trailing character out of the preview.
+  return new TextDecoder().decode(bytes.subarray(0, end), { stream: true }) + marker;
+}
 export interface Fleet {
   guard(): Promise<void>;
   create(run: Run, job: Job, save: () => void, signal: AbortSignal): Promise<Shell>;
@@ -150,7 +163,7 @@ export class RingFleet implements Fleet {
       );
       return {
         exit: out.exit_code,
-        output: (out.stdout + out.stderr).slice(0, 4096) + (out.truncated ? ' [truncated]' : ''),
+        output: toolOutput(out.stdout + out.stderr, out.truncated),
       };
     };
   }
@@ -175,19 +188,16 @@ export class RingFleet implements Fleet {
   async remove(r: Run, j: Job) {
     const name = identity(r, j);
     check(r.org === this.ring.org, 'organization', 'Wrong cleanup organization.');
-    if (!j.vm) {
-      const matches = (await this.client.listSandboxes({ name })).filter((vm) => vm.name === name);
-      check(
-        matches.length === 1,
-        'cleanup',
-        'Check Ring0 for an unconfirmed create. The hard TTL still applies.',
-      );
-      verify(matches[0], name, this.ring, this.seconds);
-      j.vm = matches[0].id;
-    }
+    check(
+      j.vm,
+      'cleanup',
+      'Missing recorded VM ID. Reconcile with Ring0 or wait for its hard deletion deadline.',
+    );
+    await this.guard();
     try {
       const vm = await this.client.getSandbox(j.vm);
       check(vm.id === j.vm && vm.name === name, 'identity', 'Refusing to delete an unrelated VM.');
+      verify(vm, name, this.ring, this.seconds);
       await this.client.destroySandbox(j.vm);
     } catch (e) {
       if (!(e instanceof Ring0Error && e.status === 404)) throw e;

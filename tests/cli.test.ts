@@ -1,5 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -110,3 +120,41 @@ it('serves discovery, planning and completion over real MCP stdio without shell 
     await client.close();
   }
 }, 15000);
+
+it('requires an owner-only config at the profile path', () => {
+  const profile = join(dir, 'config.json');
+  chmodSync(profile, 0o644);
+  expect(cli('capabilities').error?.code).toBe('profile');
+  chmodSync(profile, 0o600);
+  renameSync(profile, `${profile}.old`);
+  symlinkSync(`${profile}.old`, profile);
+  expect(cli('capabilities').error?.code).toBe('profile');
+});
+
+it('never changes permissions through a ledger link', () => {
+  const other = join(dir, 'other');
+  writeFileSync(other, '', { mode: 0o640 });
+  chmodSync(other, 0o640);
+  const before = statSync(other).mode;
+  symlinkSync(other, join(dir, 'runs.sqlite'));
+  expect(cli('list').error?.code).toBe('profile');
+  expect(statSync(other).mode).toBe(before);
+  expect(statSync(other).size).toBe(0);
+});
+
+it('keeps configured key files out of submitted inputs, including aliases', () => {
+  const profile = join(dir, 'config.json'),
+    file = join(dir, 'api.key');
+  const config = JSON.parse(readFileSync(profile, 'utf8'));
+  config.worker.key = { file };
+  writeFileSync(profile, JSON.stringify(config));
+  writeFileSync(file, 'synthetic-test-value', { mode: 0o600 });
+  const alias = join(dir, 'input.csv');
+  linkSync(file, alias);
+  for (const input of [file, alias]) {
+    const result = cli('plan', 'audit', '--unit', 'east', '--unit', 'west', '--input', input);
+    expect(result.error?.code).toBe('input');
+    expect(JSON.stringify(result)).not.toContain('synthetic-test-value');
+  }
+  expect(cli('list')).toEqual([]);
+});

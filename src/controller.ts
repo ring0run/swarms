@@ -10,7 +10,6 @@ import {
   Problem,
   type Run,
   secret,
-  stamp,
 } from './domain.js';
 import { type Fleet, RingFleet } from './fleet.js';
 import { call, work } from './models.js';
@@ -38,17 +37,41 @@ export async function execute(
   } = {},
 ) {
   const r = db.claim(id, digest(cfg), opts.recover);
-  const save = () => db.save(r);
   const stop = new AbortController();
   const deadline = AbortSignal.timeout(cfg.seconds * 1000);
   const signal = AbortSignal.any([stop.signal, deadline, ...(opts.signal ? [opts.signal] : [])]);
-  const timer = setInterval(() => {
-    if (db.signals(id).cancel) stop.abort();
-  }, 200);
+  let persistence: Problem | undefined;
+  let lostOwnership = false;
+  function halt(error: unknown) {
+    if (error instanceof Problem && error.code === 'ownership') lostOwnership = true;
+    persistence ??= lostOwnership
+      ? new Problem('ownership', 'Controller no longer owns run.')
+      : new Problem('persistence', 'Ledger unavailable. Dispatch halted. Verify cleanup before retrying.');
+    stop.abort();
+    return persistence;
+  }
+  function save() {
+    try {
+      db.save(r);
+    } catch (err) {
+      throw halt(err);
+    }
+  }
+  function poll() {
+    try {
+      if (db.cancelled(r)) stop.abort();
+    } catch (err) {
+      halt(err);
+    }
+    return signal.aborted;
+  }
+  const timer = setInterval(poll, 200);
   let fleet: Fleet | undefined;
   let guarded = false;
   async function remove(j: Job) {
     if (!fleet || !guarded || !j.cleanup || j.cleanup === 'removed') return;
+    poll();
+    if (lostOwnership) return;
     try {
       await fleet.remove(r, j);
       j.cleanup = 'removed';
@@ -57,10 +80,14 @@ export async function execute(
       event(r, `Cleanup unconfirmed for ${j.role} ${j.unit + 1}: ${diagnostic(e).message}`);
       stop.abort();
     }
-    save();
+    try {
+      db.save(r);
+    } catch (err) {
+      halt(err);
+    }
   }
   async function perform(j: Job) {
-    signal.throwIfAborted();
+    if (poll()) return;
     j.state = 'running';
     event(r, `Started ${j.role} ${j.unit + 1}`);
     save();
@@ -108,26 +135,29 @@ export async function execute(
         stop.abort();
     } finally {
       event(r, `${j.role} ${j.unit + 1} ${j.state}${j.verdict ? ` ${j.verdict}` : ''}`);
-      save();
+      if (j.role === 'worker' && !signal.aborted) {
+        const settled = r.jobs.filter((t) => t.role === 'worker' && ['failed', 'done'].includes(t.state));
+        if (settled.length >= 4 && settled.filter((t) => t.state === 'failed').length * 2 >= settled.length) {
+          event(r, 'Stopped after at least half of settled workers failed');
+          stop.abort();
+        }
+      }
+      // A failed ledger write must not skip cleanup of a confirmed machine.
+      try {
+        db.save(r);
+      } catch (err) {
+        halt(err);
+      }
       await remove(j);
     }
   }
   async function lane() {
     while (!signal.aborted) {
-      if (db.signals(id).cancel) {
-        stop.abort();
-        return;
-      }
       const j = r.jobs.find((j) => j.role === 'worker' && j.state === 'queued');
       if (!j) return;
       await perform(j);
       const v = r.jobs.find((v) => v.unit === j.unit && v.role === 'verifier');
       if (j.state === 'done' && v && !signal.aborted) await perform(v);
-      const settled = r.jobs.filter((t) => t.role === 'worker' && ['failed', 'done'].includes(t.state));
-      if (settled.length >= 4 && settled.filter((t) => t.state === 'failed').length * 2 >= settled.length) {
-        event(r, 'Stopped after at least half of settled workers failed');
-        stop.abort();
-      }
     }
   }
   const interrupted = r.phase === 'running';
@@ -142,12 +172,18 @@ export async function execute(
     }
     if (opts.recover) {
       for (const job of r.jobs) await remove(job);
+      if (r.jobs.some((j) => j.cleanup === 'unconfirmed'))
+        throw new Problem(
+          'cleanup',
+          'Cleanup remains unconfirmed. Check the organization, original VM identity and hard deadline.',
+        );
       if (interrupted)
         throw new Problem('interrupted', 'Cleaned interrupted run without replaying any tool calls.');
     } else {
       const results = await Promise.allSettled(
         Array.from({ length: Math.min(cfg.concurrency, r.units.length) }, lane),
       );
+      if (persistence) throw persistence;
       for (const x of results) if (x.status === 'rejected') throw x.reason;
       check(!deadline.aborted, 'deadline', 'Run reached its wall-clock limit.');
       check(
@@ -168,10 +204,15 @@ export async function execute(
       if (j.state === 'running') j.state = 'failed';
       if (j.cleanup === 'pending') j.cleanup = 'unconfirmed';
     }
-    if (db.signals(id).cancel || opts.signal?.aborted) r.phase = 'cancelled';
-    r.ended = stamp();
-    event(r, opts.recover ? 'Recovery finished' : `Run ${r.phase}`);
-    db.save(r, true);
+    if (persistence) {
+      r.phase = 'failed';
+      r.error = diagnostic(persistence);
+    }
+  }
+  try {
+    db.finish(r, opts.signal?.aborted, opts.recover);
+  } catch (err) {
+    throw halt(err);
   }
   return r;
 }

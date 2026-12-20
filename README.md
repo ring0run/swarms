@@ -69,7 +69,7 @@ Results are JSON on stdout. Invalid invocations and immediate errors return a no
 
 The host keeps a private SQLite ledger in `SWARM_HOME` (default `~/.config/swarms`). `swarm list` returns the latest 100 plans. Give retries the same request ID and identical parameters. A lost automatic planning response reserves its key to prevent duplicate charges. Check the ledger before starting over with a new key. Calling `run` again on a running or terminal ID returns its status. A profile admits one active run, with parallelism inside that run. A policy change requires a new plan.
 
-The detached controller survives a client disconnect. It needs a running host. `swarm cancel <id>` signals it to stop dispatch, abort model calls and remove machines. Use `wait` to check for cleanup. If the controller died, or cleanup was unconfirmed, use `swarm recover <id>`. Recovery checks the organization and exact machine identities, cleans up and leaves interrupted work failed. It never retries prior agent actions. Ring0 also gets a hard destruction deadline per VM.
+The detached controller survives a client disconnect. It needs a running host. `swarm cancel <id>` signals it to stop dispatch, abort model calls and remove machines. Use `wait` to check for cleanup. If the controller died, or cleanup was unconfirmed, use `swarm recover <id>`. Recovery checks the active organization, recorded VM ID, name and isolation policy before removal. A missing ID or mismatch leaves cleanup unconfirmed. Check the original test organization and the hard deadline. It never retries prior agent actions. Ring0 also gets a hard destruction deadline per VM.
 
 ### MCP and SDK
 
@@ -97,13 +97,13 @@ try {
 
 - Each worker gets a fresh microVM with root Bash under `/workspace`. The model runs through a controller-side OpenAI-compatible Chat Completions endpoint. Only the controller holds provider and Ring0 credentials. There is no cloned Slack adapter, Courier identity, shared disk or automatic recursive delegation.
 - Supply up to 24 flat UTF-8 inputs per plan, at most 64 KiB of serialized JSON. Every job gets the same copies in `inputs/`. Only send data authorized for the compute and inference providers. Worker and verifier prompts include bounded previews of approved files. Tool output can reach the model. Egress defaults to `deny` inside the VM. An operator can set `ring.egress` to an array of allowed domains or explicitly choose `open`.
-- Workers save `artifacts/result.txt` plus optional text files. The verifier solves the assignment on a fresh VM before seeing the candidate. Then a tool-free comparison receives its independent result and the full candidate artifacts. Candidates over 14,000 serialized bytes require manual review. A model verdict is evidence, never authority to perform an external action.
-- Inputs, output text, commands and traces remain in the profile until the operator removes them. No private chain of thought is collected by the CLI. Keep profile access restricted. Terminal approval is a workflow step for trusted local users. An agent with unrestricted access to the controller's account can change local policy. For stronger separation, expose only MCP from a dedicated account.
+- Workers save `artifacts/result.txt` plus optional text files. The verifier solves the assignment on a fresh VM before seeing the candidate. The comparison sees full inputs up to 4 KiB serialized, otherwise only file names and sizes alongside the independent result. Then a tool-free comparison receives its independent result and the full candidate artifacts. Candidates over 14,000 serialized bytes require manual review. A model verdict is evidence, never authority to perform an external action.
+- Inputs, output text, commands and traces remain in the profile until the operator removes them. No private chain of thought is collected by the CLI. Keep the profile directory private (0700) and its configuration, ledger and key files owner-only (0600). Use regular files. The CLI rejects configured key files as inputs, including hard links. Terminal approval is a workflow step for trusted local users. An agent with unrestricted access to the controller's account can change local policy. For stronger separation, expose only MCP from a dedicated account.
 - Cancellation cannot undo completed external actions. Use disposable data, narrow egress and provider-level quotas.
 
 ## Cost and scheduling
 
-Edit the generated `config.json` before planning. Each of `planner`, `worker` and `verifier` accepts a model name, base URL, credential reference (`{"env":"NAME"}` or `{"file":"/absolute/path"}`) and input/output USD per million tokens. Set `verifier` to `null` to skip verification. The defaults pair DeepSeek V4.1 Flash 1214 with GPT-4.1 mini for planning and verification. Check the rates for your provider, especially custom endpoints. The models need token usage, tool calls and JSON output support.
+Edit the generated `config.json` before planning. Each of `planner`, `worker` and `verifier` accepts a model name, base URL, credential reference (`{"env":"NAME"}` or `{"file":"/absolute/path"}`) and input/output USD per million tokens. Set `verifier` to `null` to skip verification. The defaults pair DeepSeek V4.1 Flash 1214 with GPT-4.1 mini for planning and verification. Model responses must fit within 512 KiB. Check the rates for your provider, especially custom endpoints. The models need token usage, tool calls and JSON output support.
 
 Defaults allow 12 units, four concurrent lanes, six model turns per VM and 600 seconds per run. Each lane cleans up its worker before provisioning the verifier. The scheduler stops dispatching on provider, isolation or cleanup failures and after at least half of four or more settled workers fail. Individual commands time out after 30 seconds. Tool output is clipped to 4 KiB. Repeating the same command a third time stops that job.
 
@@ -112,3 +112,7 @@ Defaults allow 12 units, four concurrent lanes, six model turns per VM and 600 s
 ## Verification
 
 `pnpm check` typechecks, lints, builds and runs the offline suites, including subprocess, SQLite, VM policy, budget, blind review and MCP tests. CI also builds the Docker image. To run a containerized controller, mount a persistent private profile owned by the container user and keep the container running through completion. Use `run <id> --wait` for one-shot containers.
+
+## License
+
+[MIT](LICENSE) © 2026 ring0.run
