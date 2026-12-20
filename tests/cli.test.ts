@@ -158,3 +158,50 @@ it('keeps configured key files out of submitted inputs, including aliases', () =
   }
   expect(cli('list')).toEqual([]);
 });
+
+it.skipIf(spawnSync('python3', ['--version']).status === null)(
+  'permits recovery after an exited controller is waiting to be reaped',
+  () => {
+    const p = cli('plan', '--example');
+    // The parent holds the exited child until status and recovery have both run.
+    const test = spawnSync(
+      'python3',
+      [
+        '-I',
+        '-c',
+        `
+import os, sys, time, sqlite3, subprocess, json
+pid=os.fork()
+if pid==0:
+    os._exit(0)
+try:
+    def state():
+        if sys.platform=="linux":
+            with open("/proc/%s/stat" % pid) as f:
+                return f.read().rsplit(")",1)[1].strip()[0]
+        return subprocess.check_output(["/bin/ps","-p",str(pid),"-o","state="]).strip().decode()[0]
+    for i in range(100):
+        if state()=="Z":
+            break
+        time.sleep(.01)
+    assert state()=="Z"
+    with sqlite3.connect(os.path.join(os.environ["SWARM_HOME"],"runs.sqlite")) as db:
+        db.execute("UPDATE runs SET owner=?, data=json_set(data,'$.phase','running')",(pid,))
+    def run(command):
+        return json.loads(subprocess.check_output([sys.argv[1],sys.argv[2],command,sys.argv[3]]))
+    status=run("status")
+    assert status["interrupted"] and status["next"]=="recover", status
+    assert run("recover")["phase"]=="failed"
+finally:
+    os.waitpid(pid,0)
+`,
+        process.execPath,
+        entry,
+        p.id,
+      ],
+      { env: { PATH: process.env.PATH, SWARM_HOME: dir }, timeout: 6000, encoding: 'utf8' },
+    );
+    expect(test.status, test.stderr).toBe(0);
+  },
+  10000,
+);

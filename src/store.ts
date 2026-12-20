@@ -5,27 +5,27 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { check, event, idSchema, Problem, type Run, stamp } from './domain.js';
 
-// A live PID can belong to a different process after a controller exits.
-function processBirth(pid: number): string | null {
+// A PID may refer to a new process, or to an exited child awaiting reaping.
+// Unknown process metadata falls back to the OS liveness check.
+function processInfo(pid: number): { exited: boolean; birth: string | null } | undefined {
   try {
     if (process.platform === 'linux') {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (['Z', 'X', 'x'].includes(fields[0])) return { exited: true, birth: null };
       const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-      return start ? `${boot}:${start}` : null;
+      return { exited: false, birth: fields[19] ? `${boot}:${fields[19]}` : null };
     }
     if (process.platform === 'darwin') {
-      return (
-        execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
-          env: { LC_ALL: 'C', TZ: 'UTC' },
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 1000,
-        }).trim() || null
-      );
+      const info = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'state=', '-o', 'lstart='], {
+        env: { LC_ALL: 'C', TZ: 'UTC' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1000,
+      }).trim();
+      return { exited: info.startsWith('Z'), birth: info.replace(/^\S+\s*/, '') || null };
     }
   } catch {}
-  return null;
 }
 
 // One controller per profile. Keep cancellation separate from controller checkpoints.
@@ -139,9 +139,9 @@ export class Store {
       } catch (error) {
         alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
       }
-    if (alive && row.birth) {
-      const birth = processBirth(pid);
-      if (birth && birth !== row.birth) alive = false;
+    if (alive) {
+      const info = processInfo(pid);
+      if (info?.exited || (info?.birth && row.birth && info.birth !== row.birth)) alive = false;
     }
     // A controller may have committed its final transaction while we checked the PID.
     const current = pid && !alive ? query.get(id) : row;
@@ -205,7 +205,7 @@ export class Store {
       const token = newId();
       this.db
         .prepare('INSERT OR REPLACE INTO claims(id,token,birth) VALUES(?,?,?)')
-        .run(id, token, processBirth(process.pid));
+        .run(id, token, processInfo(process.pid)?.birth ?? null);
       this.claims.set(r, token);
       return r;
     });
