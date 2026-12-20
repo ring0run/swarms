@@ -118,7 +118,7 @@ export class Swarms {
     return this.status((await plan(this.db, this.config, request)).id);
   }
   private view({ r, s }: ReturnType<Store['snapshot']>) {
-    const interrupted = r.phase === 'running' && !s.alive;
+    const interrupted = (s.pid > 0 || r.phase === 'running') && !s.alive;
     const cleanup = r.jobs
       .filter((j) => j.cleanup === 'unconfirmed')
       .map((j) => j.vm ?? `${j.role}-${j.unit}`);

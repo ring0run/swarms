@@ -183,9 +183,11 @@ export class Store {
     return this.atomic(() => {
       const r = this.get(id);
       if (recover) {
+        const owner = this.signals(id);
+        // A recovering controller can exit after its final removal but before releasing the slot.
         check(
-          !this.signals(id).alive &&
-            (r.phase === 'running' || r.jobs.some((j) => j.cleanup === 'unconfirmed')),
+          !owner.alive &&
+            (owner.pid > 0 || r.phase === 'running' || r.jobs.some((j) => j.cleanup === 'unconfirmed')),
           'phase',
           'No interrupted controller or unfinished cleanup.',
         );

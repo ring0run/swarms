@@ -205,3 +205,17 @@ finally:
   },
   10000,
 );
+
+it('releases an interrupted recovery even when its last cleanup already succeeded', () => {
+  const p = cli('plan', '--example');
+  const db = new DatabaseSync(join(dir, 'runs.sqlite'));
+  db.exec(
+    `UPDATE runs SET owner=2000000000,data=json_set(data,'$.phase','failed','$.jobs[0].cleanup','removed')`,
+  );
+  db.close();
+  expect(cli('status', p.id).next).toBe('recover');
+  expect(cli('recover', p.id).phase).toBe('failed');
+  expect(cli('status', p.id).interrupted).toBe(false);
+  const next = cli('plan', '--example');
+  expect(cli('run', next.id, '--wait').phase).toBe('completed');
+});
