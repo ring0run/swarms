@@ -72,7 +72,7 @@ export async function execute(
           j,
           r.goal,
           r.units[j.unit],
-          Object.keys(r.inputs),
+          r.inputs,
           shell,
           save,
           signal,

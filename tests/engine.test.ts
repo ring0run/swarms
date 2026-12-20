@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execute } from '../src/controller.js';
 import { defaults, digest, emptyUsage, filesSchema, type Job, Problem } from '../src/domain.js';
 import { type Fleet, identity, RingFleet, verify } from '../src/fleet.js';
-import { type Call, call, work } from '../src/models.js';
+import { type Call, call, inputManifest, work } from '../src/models.js';
 import { example, plan, quote } from '../src/plan.js';
 import { Store } from '../src/store.js';
 
@@ -196,7 +196,7 @@ describe('lifecycle', () => {
       usage: emptyUsage(),
     };
     const run = (invoke: Call) =>
-      work(cfg, job, 'goal', 'unit', [], shell, () => {}, new AbortController().signal, invoke, {
+      work(cfg, job, 'goal', 'unit', {}, shell, () => {}, new AbortController().signal, invoke, {
         'result.txt': 'x',
       });
     await expect(run(async () => ({ content: 'pass' }))).rejects.toMatchObject({ code: 'evidence' });
@@ -307,7 +307,7 @@ it('keeps the final tool opportunity available to save work', async () => {
     job,
     'sales',
     'audit',
-    [],
+    {},
     shell,
     () => {},
     new AbortController().signal,
@@ -348,7 +348,7 @@ it('compacts oversized model history before the next request and keeps the lates
     job,
     'sales',
     'audit',
-    [],
+    {},
     shell,
     () => {},
     new AbortController().signal,
@@ -361,4 +361,15 @@ it('compacts oversized model history before the next request and keeps the lates
   expect(context.length).toBeLessThan(30000);
   expect(context).toContain('75');
   expect(context).toContain('sales');
+});
+
+it('grounds commands in actual file headers and sample rows without sending whole files', () => {
+  const rows = 'month,region,tickets\nMarch,East,5\nApril,West,7';
+  const files = Object.fromEntries(
+    Array.from({ length: 24 }, (_, i) => [`${i}.csv`, rows + 'x'.repeat(500)]),
+  );
+  const preview = inputManifest(files);
+  expect(preview[0].preview).toBe('month,region,tickets\nMarch,East,5');
+  expect(preview[0].bytes).toBe(Buffer.byteLength(files['0.csv']));
+  expect(inputManifest({ 'big.csv': 'x'.repeat(8000) })[0].preview).toHaveLength(240);
 });
